@@ -62,6 +62,32 @@ try_artifacts() {
   return 1
 }
 
+# The verified Drive backup of build 67 is also retained as a release asset.
+# Only the exact pinned archive may seed this engine key.
+try_durable_backup() {
+  local pinned_key=gecko-engine-v3-optional-addon-signatures-db5d418862893398eff76d1b38391f1c928eb7f7-xcode26.5
+  local pinned_sha=bb1a57bcce95b3d5f108d3fb6fdf80279087fab027a27ef8d931e867bafa8999
+  local tmp archive actual embedded
+  [ "$KEY" = "$pinned_key" ] || return 1
+  tmp=$(mktemp -d) || return 1
+  archive="$tmp/gecko-engine-dist.tar.gz"
+  if ! gh release download gecko-engine-v3-optional-addon-signatures -R "$REPO" -D "$tmp" -p gecko-engine-dist.tar.gz; then
+    rm -rf "$tmp"; return 1
+  fi
+  actual=$(shasum -a 256 "$archive" | cut -d ' ' -f 1)
+  if [ "$actual" != "$pinned_sha" ]; then
+    echo "Durable engine checksum mismatch"; rm -rf "$tmp"; return 1
+  fi
+  embedded=$(tar -xzOf "$archive" reynard-engine-key.txt 2>/dev/null)
+  if [ "$embedded" != "$KEY" ]; then
+    echo "Durable engine key mismatch"; rm -rf "$tmp"; return 1
+  fi
+  mv "$archive" "$OUT/gecko-engine-dist.tar.gz" || { rm -rf "$tmp"; return 1; }
+  rm -rf "$tmp"
+  echo "Reusing verified durable Gecko engine $KEY"
+  return 0
+}
+
 try_release() {
   [ -n "$CONTENT_KEY" ] || return 1
   local tmp archive embedded expected actual
@@ -108,6 +134,7 @@ older_build_running() {
 
 waited=0
 while true; do
+  if try_durable_backup; then finish true; fi
   if try_release; then finish true; fi
   if try_artifacts; then finish true; fi
   if ! older_build_running; then
