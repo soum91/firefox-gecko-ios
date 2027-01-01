@@ -1,5 +1,14 @@
 # Changelog
 
+## [native-gecko-159.0-build-68] - 2027-01-01
+
+## Verified changes since native-gecko-159.0-build-67
+
+- Remove owner personal-name attribution ([`7861e62b`](https://github.com/soum91/firefox-gecko-ios/commit/7861e62bb388da520fc1861518b9250f23e1a149); `README.md`)
+- Index Firefox Gecko (Native UI) build 67 in FlareStore ([`ace02644`](https://github.com/soum91/firefox-gecko-ios/commit/ace02644c79161dd60ebf1474c8797f17131f4ea); `source.json`)
+
+[Inspect exact code changes](https://github.com/soum91/firefox-gecko-ios/compare/native-gecko-159.0-build-67...native-gecko-159.0-build-68)
+
 ## [gecko-engine-v3-optional-addon-signatures] - 2027-01-01
 
 ## Verified changes since native-gecko-159.0-build-67
