@@ -51,6 +51,18 @@ final class GeckoTabEngine {
     private(set) var canGoForward = false
     private(set) var isSecure = false
     private var sessionState: GeckoSessionState?
+    private var requestedURL: URL?
+    private var deferredRestore: GeckoSessionState?
+    private var isClosed = false
+    private var isVisible = false
+    private var watchdog: Task<Void, Never>?
+    private var recoveryAttempts = 0
+    private var navigationGeneration = 0
+    private var isShowingInternalPage = false
+    private var hasStartedNavigation = false
+    private var committedNavigation = false
+    private var loadFailed = false
+    private var foregroundObserver: NSObjectProtocol?
 
     init(host: TabWebView, isPrivate: Bool) {
         self.host = host
@@ -60,15 +72,29 @@ final class GeckoTabEngine {
         attachDelegates()
         GeckoAddonManager.shared.start()
         GeckoTimbreButton.shared.update()
-        session.open(windowId: Self.pendingWindowID)
+        let pendingSessionOpenID = Self.pendingWindowID
         Self.pendingWindowID = nil
-        geckoView.session = session
+        // Open only when the initial URL/restore state and Firefox's observers
+        // are ready. Add-on-created windows must be adopted immediately.
+        if let windowID = pendingSessionOpenID {
+            openSession(windowID: windowID)
+        }
         geckoView.frame = host.bounds
         geckoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         geckoView.backgroundColor = .systemBackground
         host.addSubview(geckoView)
-        // The WebKit content underneath never loads a page in Gecko mode.
+        // Keep the actual compositing surface above WebKit's empty scroll view.
         host.scrollView.isHidden = true
+        geckoView.isHidden = true
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isClosed else { return }
+                self.updateActivation()
+                if self.loading && !self.committedNavigation { self.armWatchdog() }
+            }
+        }
     }
 
     private func attachDelegates() {
@@ -77,54 +103,182 @@ final class GeckoTabEngine {
         session.contentDelegate = bridge
     }
 
+    private func openSession(windowID: String? = nil) {
+        guard !isClosed, !session.isOpen() else { return }
+        session.open(windowId: windowID)
+        geckoView.session = session
+    }
+
+    func layoutSurface() {
+        guard let host, !isClosed else { return }
+        if geckoView.frame != host.bounds { geckoView.frame = host.bounds }
+        if host.subviews.last !== geckoView { host.bringSubviewToFront(geckoView) }
+        if session.isOpen(), geckoView.subviews.isEmpty {
+            geckoView.session = session
+        }
+    }
+
     func close() {
+        guard !isClosed else { return }
+        isClosed = true
+        if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+        foregroundObserver = nil
+        watchdog?.cancel()
+        geckoView.session = nil
         session.close()
         geckoView.removeFromSuperview()
     }
 
     // MARK: Commands from Firefox
 
-    func load(_ url: URL?) {
-        guard let url else { return }
+    func load(_ url: URL?, bypassCache: Bool = false) {
+        guard let url, !isClosed else { return }
+        deferredRestore = nil
+        recoveryAttempts = 0
+        navigationGeneration += 1
         if url.scheme?.lowercased() == "internal" {
             showFirefoxInternalPage(url)
             return
         }
-        applySettings(for: url)
-        session.load(url.absoluteString)
+        isShowingInternalPage = false
+        requestedURL = url
+        hasStartedNavigation = false
+        committedNavigation = false
+        geckoView.isHidden = (currentURL?.scheme?.lowercased() == "internal")
+        // Do not set currentURL until Gecko commits: the displayed origin
+        // must never claim to be a page that has not actually loaded.
+        change("loading") { loading = true }
+        change("estimatedProgress") { progress = 0.1 }
+        loadFailed = false
+        // The native homepage is shown instead of the TabWebView until the
+        // first commit; waiting for didMoveToWindow here would deadlock it.
+        startPendingNavigation(bypassCache: bypassCache)
     }
 
-    func goBack() { session.goBack() }
-    func goForward() { session.goForward() }
-    func reload(bypassCache: Bool) {
-        // Firefox's Request Desktop Site toggles its domain list, then reloads.
-        if let currentURL { applySettings(for: currentURL) }
-        // GeckoSession.LOAD_FLAGS_BYPASS_CACHE
-        session.reload(flags: bypassCache ? 1 : 0)
+    private func startPendingNavigation(bypassCache: Bool = false) {
+        guard !isClosed, let url = requestedURL, !hasStartedNavigation else { return }
+        hasStartedNavigation = true
+        applySettings(for: url)
+        openSession()
+        updateActivation()
+        if let state = deferredRestore {
+            deferredRestore = nil
+            session.restoreState(state)
+        } else {
+            session.load(url.absoluteString, flags: bypassCache ? GeckoSessionLoadFlags.bypassCache : GeckoSessionLoadFlags.none)
+        }
+        armWatchdog()
     }
-    func stopLoading() { session.stop() }
+
+    func goBack() {
+        guard session.isOpen() else { return }
+        session.goBack()
+    }
+    func goForward() {
+        guard session.isOpen() else { return }
+        session.goForward()
+    }
+    func reload(bypassCache: Bool) {
+        if isShowingInternalPage, let currentURL {
+            showFirefoxInternalPage(currentURL)
+            return
+        }
+        if (loading || loadFailed), let url = requestedURL {
+            load(url, bypassCache: bypassCache)
+        } else if session.isOpen(), let url = currentURL, url.absoluteString != "about:blank" {
+            requestedURL = url
+            recoveryAttempts = 0
+            navigationGeneration += 1
+            committedNavigation = false
+            applySettings(for: url)
+            updateActivation()
+            session.reload(flags: bypassCache ? GeckoSessionLoadFlags.bypassCache : GeckoSessionLoadFlags.none)
+            armWatchdog()
+        } else if let url = requestedURL ?? currentURL {
+            load(url, bypassCache: bypassCache)
+        }
+    }
+    func stopLoading() {
+        watchdog?.cancel()
+        navigationGeneration += 1
+        requestedURL = nil
+        deferredRestore = nil
+        if session.isOpen() { session.stop() }
+        change("loading") { loading = false }
+        change("estimatedProgress") { progress = 1 }
+        updateActivation()
+    }
 
     func setVisible(_ visible: Bool) {
+        guard !isClosed else { return }
+        isVisible = visible
+        if visible {
+            layoutSurface()
+            if !isShowingInternalPage {
+                startPendingNavigation()
+                if loading && !committedNavigation { armWatchdog() }
+            }
+        }
+        updateActivation()
+    }
+
+    private func updateActivation() {
         guard session.isOpen() else { return }
-        session.setActive(visible)
-        session.setAddonTabActive(visible)
-        if visible { session.setFocused(true) }
+        let active = (isVisible || (loading && !committedNavigation)) && !isShowingInternalPage
+        session.setActive(active)
+        session.setAddonTabActive(isVisible)
+        session.setFocused(isVisible && active)
     }
 
     var interactionState: Data? {
-        guard let serialized = sessionState?.serializedString() else { return nil }
+        guard !isShowingInternalPage,
+              let state = deferredRestore ?? sessionState,
+              let serialized = state.serializedString() else { return nil }
         return Data((Self.interactionStatePrefix + serialized).utf8)
     }
 
-    func restore(interactionState data: Data) {
-        guard let text = String(data: data, encoding: .utf8),
+    @discardableResult
+    func restore(interactionState data: Data, expectedURL: URL? = nil) -> Bool {
+        guard !isClosed, let text = String(data: data, encoding: .utf8),
               text.hasPrefix(Self.interactionStatePrefix),
               let state = GeckoSessionState(serializedString: String(text.dropFirst(Self.interactionStatePrefix.count))),
-              !state.isEmpty else {
-            return
+              let index = state.currentHistoryIndex, state.history.indices.contains(index),
+              let url = URL(string: state.history[index].url),
+              url.absoluteString != "about:blank",
+              url.scheme?.lowercased() != "internal",
+              expectedURL == nil || expectedURL == url else {
+            return false
         }
+        navigationGeneration += 1
+        recoveryAttempts = 0
+        isShowingInternalPage = false
+        requestedURL = url
         sessionState = state
-        session.restoreState(state)
+        deferredRestore = state
+        hasStartedNavigation = false
+        committedNavigation = false
+        change("title") { currentTitle = state.history[index].title }
+        change("loading") { loading = true }
+        change("estimatedProgress") { progress = 0.1 }
+        geckoView.isHidden = false
+        loadFailed = false
+        startPendingNavigation()
+        return true
+    }
+
+    // A single bounded recovery for a session that never even commits a page.
+    // Never retry a page that is merely slow after committing, or a stopped load.
+    private func armWatchdog() {
+        watchdog?.cancel()
+        let generation = navigationGeneration
+        watchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard !Task.isCancelled, let self,
+                  self.navigationGeneration == generation, self.loading,
+                  !self.committedNavigation,
+                  UIApplication.shared.applicationState == .active else { return }
+            self.recoverFromContentProcessLoss()
+        }
     }
 
     /// Firefox renders its own pages (home, error, session restore) from
@@ -134,6 +288,13 @@ final class GeckoTabEngine {
     /// Firefox without handing it to Gecko.
     private func showFirefoxInternalPage(_ url: URL) {
         guard let host else { return }
+        isShowingInternalPage = true
+        requestedURL = nil
+        sessionState = nil
+        watchdog?.cancel()
+        if session.isOpen() { session.stop() }
+        geckoView.isHidden = true
+        updateActivation()
         host.navigationDelegate?.webView?(host, didStartProvisionalNavigation: nil)
         change("URL") { currentURL = url }
         change("title") { currentTitle = nil }
@@ -147,41 +308,62 @@ final class GeckoTabEngine {
     // MARK: Events from Gecko
 
     fileprivate func pageStarted(_ urlString: String) {
-        guard let host else { return }
-        // A link to a site that needs another user agent (AMO, desktop mode)
-        // is reloaded with it, as Reynard does.
-        if let url = URL(string: urlString), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-           applySettings(for: url) {
-            session.load(urlString)
-            return
-        }
+        guard let host, !isClosed, !isShowingInternalPage,
+              let url = URL(string: urlString),
+              url.absoluteString != "about:blank" || requestedURL?.absoluteString == "about:blank" else { return }
+        // Updating settings must not issue a second navigation inside pageStart:
+        // it cancels the original request, races redirects and emits blank loads.
+        applySettings(for: url)
+        requestedURL = url
+        committedNavigation = false
         change("loading") { loading = true }
         change("estimatedProgress") { progress = 0.1 }
         host.navigationDelegate?.webView?(host, didStartProvisionalNavigation: nil)
+        armWatchdog()
     }
 
     fileprivate func locationChanged(_ urlString: String?) {
-        guard let host else { return }
-        let url = urlString.flatMap { URL(string: $0) }
+        guard let host, !isClosed, !isShowingInternalPage,
+              let urlString, let url = URL(string: urlString) else { return }
+        // Gecko emits an initial about:blank when its window opens. It is not
+        // a commit for the actual requested navigation or restored history.
+        if url.absoluteString == "about:blank", requestedURL?.absoluteString != "about:blank" { return }
+        if url.scheme?.lowercased() == "internal" { return }
+        committedNavigation = true
+        watchdog?.cancel()
+        if currentURL != url { change("title") { currentTitle = nil } }
         change("URL") { currentURL = url }
-        change("hasOnlySecureContent") { isSecure = url?.scheme?.lowercased() == "https" }
+        change("hasOnlySecureContent") { isSecure = url.scheme?.lowercased() == "https" }
+        geckoView.isHidden = false
+        layoutSurface()
         host.navigationDelegate?.webView?(host, didCommit: nil)
     }
 
     fileprivate func progressChanged(_ percent: Int) {
-        change("estimatedProgress") { progress = max(0.1, min(1, Double(percent) / 100)) }
+        guard !isShowingInternalPage, loading else { return }
+        change("estimatedProgress") { progress = max(progress, min(0.99, Double(percent) / 100)) }
     }
 
-    /// Gecko shows its own error pages, so a failed load is still reported to
-    /// Firefox as finished; Firefox's error pages need WebKit.
-    fileprivate func pageStopped() {
-        guard let host else { return }
+    /// A completed Gecko error page is still rendered by Gecko. Do not
+    /// synthesize Firefox's WebKit error URL or replace a real URL with blank.
+    fileprivate func pageStopped(success: Bool) {
+        guard let host, !isShowingInternalPage, loading else { return }
+        if !committedNavigation, requestedURL?.absoluteString != "about:blank" {
+            // Ignore startup about:blank's successful stop; the real load
+            // either commits, reports failure, or hits the bounded watchdog.
+            return
+        }
+        watchdog?.cancel()
+        requestedURL = nil
+        recoveryAttempts = 0
         change("estimatedProgress") { progress = 1 }
         change("loading") { loading = false }
+        updateActivation()
         host.navigationDelegate?.webView?(host, didFinish: nil)
     }
 
     fileprivate func titleChanged(_ title: String) {
+        guard !isShowingInternalPage, committedNavigation else { return }
         change("title") { currentTitle = title.isEmpty ? nil : title }
     }
 
@@ -194,12 +376,17 @@ final class GeckoTabEngine {
     }
 
     fileprivate func sessionStateChanged(_ state: GeckoSessionState) {
+        guard !isShowingInternalPage, !state.isEmpty,
+              let index = state.currentHistoryIndex, state.history.indices.contains(index),
+              let url = URL(string: state.history[index].url),
+              url.absoluteString != "about:blank",
+              url == currentURL || url == requestedURL else { return }
         sessionState = GeckoSessionState(copying: state)
     }
 
     /// Opened-in-new-window links load in this tab for now.
     fileprivate func openInThisTab(_ uri: String) {
-        session.load(uri)
+        if let url = URL(string: uri) { load(url) }
     }
 
     /// Firefox's download prompt; `decide` tells Gecko whether to keep streaming.
@@ -219,15 +406,37 @@ final class GeckoTabEngine {
     /// A crashed or killed content process leaves the session unusable:
     /// reopen it and reload the page the tab was showing.
     fileprivate func recoverFromContentProcessLoss() {
-        session.close()
-        session = GeckoSession(settings: Self.sessionSettings(for: currentURL, isPrivate: isPrivate), isPrivateMode: isPrivate)
-        attachDelegates()
-        session.open()
-        geckoView.session = session
-        setVisible(host?.window != nil)
-        if let url = currentURL, url.scheme?.lowercased() != "internal" {
-            session.load(url.absoluteString)
+        guard !isClosed, !isShowingInternalPage else { return }
+        watchdog?.cancel()
+        let url = requestedURL ?? currentURL
+        guard recoveryAttempts < 1, let url, url.absoluteString != "about:blank" else {
+            loadFailed = true
+            change("loading") { loading = false }
+            change("estimatedProgress") { progress = 1 }
+            // Keep the last committed origin; the user can retry with Reload.
+            // Retire the failed process so an explicit reload opens a fresh one.
+            geckoView.session = nil
+            session.close()
+            session = GeckoSession(settings: Self.sessionSettings(for: url, isPrivate: isPrivate), isPrivateMode: isPrivate)
+            attachDelegates()
+            hasStartedNavigation = false
+            geckoView.isHidden = false
+            return
         }
+        recoveryAttempts += 1
+        navigationGeneration += 1
+        let old = session
+        geckoView.session = nil
+        session = GeckoSession(settings: Self.sessionSettings(for: url, isPrivate: isPrivate), isPrivateMode: isPrivate)
+        attachDelegates()
+        old.close()
+        requestedURL = url
+        deferredRestore = nil
+        hasStartedNavigation = false
+        committedNavigation = false
+        change("loading") { loading = true }
+        change("estimatedProgress") { progress = 0.1 }
+        startPendingNavigation()
     }
 
     // MARK: User agent
@@ -296,9 +505,10 @@ final class GeckoTabEngine {
 final class GeckoTabDelegateBridge: ProgressDelegate, NavigationDelegate, ContentDelegate, @unchecked Sendable {
     weak var engine: GeckoTabEngine?
 
-    private func onMain(_ work: @escaping @MainActor (GeckoTabEngine) -> Void) {
+    private func onMain(session: GeckoSession, _ work: @escaping @MainActor (GeckoTabEngine) -> Void) {
+        let sessionID = ObjectIdentifier(session)
         let apply: @MainActor () -> Void = { [weak self] in
-            guard let engine = self?.engine else { return }
+            guard let engine = self?.engine, ObjectIdentifier(engine.session) == sessionID else { return }
             work(engine)
         }
         if Thread.isMainThread {
@@ -310,33 +520,33 @@ final class GeckoTabDelegateBridge: ProgressDelegate, NavigationDelegate, Conten
 
     // ProgressDelegate
     func onPageStart(session: GeckoSession, url: String) {
-        onMain { $0.pageStarted(url) }
+        onMain(session: session) { $0.pageStarted(url) }
     }
 
     func onPageStop(session: GeckoSession, success: Bool) {
-        onMain { $0.pageStopped() }
+        onMain(session: session) { $0.pageStopped(success: success) }
     }
 
     func onProgressChange(session: GeckoSession, progress: Int) {
-        onMain { $0.progressChanged(progress) }
+        onMain(session: session) { $0.progressChanged(progress) }
     }
 
     func onSessionStateChange(session: GeckoSession, sessionState: GeckoSessionState) {
         let snapshot = GeckoSessionState(copying: sessionState)
-        onMain { $0.sessionStateChanged(snapshot) }
+        onMain(session: session) { $0.sessionStateChanged(snapshot) }
     }
 
     // NavigationDelegate
     func onLocationChange(session: GeckoSession, url: String?, permissions: [ContentPermission]) {
-        onMain { $0.locationChanged(url) }
+        onMain(session: session) { $0.locationChanged(url) }
     }
 
     func onCanGoBack(session: GeckoSession, canGoBack: Bool) {
-        onMain { $0.canGoBackChanged(canGoBack) }
+        onMain(session: session) { $0.canGoBackChanged(canGoBack) }
     }
 
     func onCanGoForward(session: GeckoSession, canGoForward: Bool) {
-        onMain { $0.canGoForwardChanged(canGoForward) }
+        onMain(session: session) { $0.canGoForwardChanged(canGoForward) }
     }
 
     /// Web schemes stay in Gecko; anything else (tel:, mailto:, App Store and
@@ -365,26 +575,31 @@ final class GeckoTabDelegateBridge: ProgressDelegate, NavigationDelegate, Conten
     }
 
     func onNewSession(session: GeckoSession, uri: String, windowId: String, target: LoadRequestTarget) async -> GeckoSession? {
-        onMain { $0.openInThisTab(uri) }
+        onMain(session: session) { $0.openInThisTab(uri) }
         return nil
     }
 
     // ContentDelegate
     func onTitleChange(session: GeckoSession, title: String) {
-        onMain { $0.titleChanged(title) }
+        onMain(session: session) { $0.titleChanged(title) }
     }
 
     func onCrash(session: GeckoSession) {
-        onMain { $0.recoverFromContentProcessLoss() }
+        onMain(session: session) { $0.recoverFromContentProcessLoss() }
     }
 
     func onKill(session: GeckoSession) {
-        onMain { $0.recoverFromContentProcessLoss() }
+        onMain(session: session) { $0.recoverFromContentProcessLoss() }
     }
 
     func onExternalResponse(session: GeckoSession, response: ExternalResponseInfo) async -> Bool {
-        await withCheckedContinuation { continuation in
-            onMain { engine in
+        let sessionID = ObjectIdentifier(session)
+        return await withCheckedContinuation { continuation in
+            Task { @MainActor [weak self] in
+                guard let engine = self?.engine, ObjectIdentifier(engine.session) == sessionID else {
+                    continuation.resume(returning: false)
+                    return
+                }
                 engine.offerDownload(response) { continuation.resume(returning: $0) }
             }
         }

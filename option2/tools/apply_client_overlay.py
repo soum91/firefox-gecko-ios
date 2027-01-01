@@ -291,7 +291,7 @@ TAB_WEBVIEW_OVERRIDES = """
     @discardableResult
     override func load(_ request: URLRequest) -> WKNavigation? {
         if let gecko {
-            gecko.load(request.url)
+            gecko.load(request.url, bypassCache: request.cachePolicy == .reloadIgnoringLocalAndRemoteCacheData || request.cachePolicy == .reloadIgnoringLocalCacheData)
             return nil
         }
         return super.load(request)
@@ -369,6 +369,11 @@ TAB_WEBVIEW_OVERRIDES = """
         gecko?.setVisible(window != nil)
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        gecko?.layoutSurface()
+    }
+
 """
 
 
@@ -420,6 +425,111 @@ def patch_tab_webview(root: Path) -> None:
     text = text.rstrip("\n") + f"\n\n{MARKER}\n" + unlinted(overlay_body("GeckoTabEngine.swift")) + "\n"
     path.write_text(text, encoding="utf-8")
     print(f"patched {path}")
+
+
+def patch_tab_lifecycle(root: Path) -> None:
+    """Choose ONE restoration path; register the tab before callbacks can arrive."""
+    path = root / CLIENT / "TabManagement/Tab.swift"
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(
+        text,
+        "        restore(webView, interactionState: restoreSessionData)\n\n"
+        "        self.webView = webView\n",
+        "        if webView.gecko == nil { restore(webView, interactionState: restoreSessionData) }\n"
+        "        self.webView = webView\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "        tabDelegate?.tab(self, didCreateWebView: webView)\n",
+        "        tabDelegate?.tab(self, didCreateWebView: webView)\n"
+        "        if webView.gecko != nil { restore(webView, interactionState: restoreSessionData) }\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "    func restore(_ webView: WKWebView, interactionState: Data? = nil) {\n",
+        "    func restore(_ webView: WKWebView, interactionState: Data? = nil) {\n"
+        "        if let gecko = (webView as? TabWebView)?.gecko {\n"
+        "            if let interactionState, let url,\n"
+        "               gecko.restore(interactionState: interactionState, expectedURL: url) { return }\n"
+        "            gecko.load(url)\n"
+        "            return\n"
+        "        }\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "        webView?.navigationDelegate = nil\n"
+        "        webView?.removeFromSuperview()\n",
+        "        webView?.navigationDelegate = nil\n"
+        "        webView?.gecko?.close()\n"
+        "        webView?.removeFromSuperview()\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "    func reload(bypassCache: Bool = false) {\n"
+        "        if cancelTemporaryDocumentDownload() {\n"
+        "            return\n"
+        "        }\n",
+        "    func reload(bypassCache: Bool = false) {\n"
+        "        if cancelTemporaryDocumentDownload() {\n"
+        "            return\n"
+        "        }\n"
+        "        if let gecko = webView?.gecko {\n"
+        "            gecko.reload(bypassCache: bypassCache)\n"
+        "            return\n"
+        "        }\n",
+        str(path),
+    )
+    path.write_text(text, encoding="utf-8")
+    print(f"patched Gecko tab lifecycle in {path}")
+
+    path = root / CLIENT / "TabManagement/TabManagerImplementation.swift"
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(
+        text,
+        "        // Create the webview right away for tabs that are not zombies\n",
+        "        // Install Gecko callbacks before the first navigation starts.\n"
+        "        if GeckoTabEngine.isEnabled { tab.navigationDelegate = navigationDelegate }\n"
+        "        // Create the webview right away for tabs that are not zombies\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "        if let request = request {\n"
+        "            tab.loadRequest(request)\n",
+        "        if let request = request {\n"
+        "            if tab.webView?.gecko == nil || request.url != tab.url { tab.loadRequest(request) }\n",
+        str(path),
+    )
+    path.write_text(text, encoding="utf-8")
+    print(f"patched initial Gecko navigation in {path}")
+
+    path = root / CLIENT / "Frontend/Browser/BrowserViewController/Views/BrowserViewController.swift"
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(
+        text,
+        '            if webView.url == nil && selectedTab.url?.absoluteString != "about:blank" {\n',
+        '            if webView.gecko == nil && webView.url == nil && selectedTab.url?.absoluteString != "about:blank" {\n',
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "        updateUIAfterTabSelection(selectedTab: selectedTab, previousTab: previousTab)\n"
+        "\n"
+        "        if needsReload {\n",
+        "        updateUIAfterTabSelection(selectedTab: selectedTab, previousTab: previousTab)\n"
+        "        if let gecko = selectedTab.webView?.gecko {\n"
+        "            updateInContentHomePanel(gecko.currentURL ?? selectedTab.url)\n"
+        "        }\n"
+        "\n"
+        "        if needsReload {\n",
+        str(path),
+    )
+    path.write_text(text, encoding="utf-8")
+    print(f"patched Gecko tab selection in {path}")
 
 
 def patch_empty_onboarding(root: Path) -> None:
@@ -558,6 +668,7 @@ def apply(root: Path, reynard: Path) -> None:
     patch_fxa_account_file_fallback(root)
     patch_main(root)
     patch_tab_webview(root)
+    patch_tab_lifecycle(root)
     patch_empty_onboarding(root)
     patch_downloads(root, reynard.resolve())
     patch_addons(root)

@@ -1,4 +1,4 @@
-Mozilla's Firefox 159 app (its own UI, tab tray, menus and settings) with web pages rendered by the Reynard Gecko engine instead of WebKit.
+Navigation and session repair: filter startup blank URLs, avoid duplicate loads and restores, keep Gecko active until the page commits, repair view attachment and bound failed-session recovery. Reuses the verified v3 compiled engine.
 
 **Persistence correction in the next build:** Gecko now gets an explicit app-private profile directory for site cookies and installed WebExtensions. Firefox Account/Sync credentials use this sideloaded app's own Keychain access group instead of Mozilla's unavailable shared group, with a protected app-private fallback if the Keychain write fails, following Reynard's Sync storage behavior. Because the Keychain namespace changes, Firefox Account may require one sign-in after updating; the new token should then remain available across relaunches.
 
