@@ -4,6 +4,7 @@
 import Foundation
 import UIKit
 import WebKit
+import Shared
 @preconcurrency import GeckoView
 
 // MARK: - Gecko-rendered Firefox tabs
@@ -55,6 +56,12 @@ final class GeckoTabEngine {
     private var deferredRestore: GeckoSessionState?
     private var isClosed = false
     private var isVisible = false
+    private weak var surfaceContainer: UIView?
+    private let failureLabel = UILabel()
+    private let retryButton = UIButton(type: .system)
+    private var hasPainted = false
+    private var isMounted = false
+    private var pendingBypassCache = false
     private var watchdog: Task<Void, Never>?
     private var recoveryAttempts = 0
     private var navigationGeneration = 0
@@ -79,20 +86,32 @@ final class GeckoTabEngine {
         if let windowID = pendingSessionOpenID {
             openSession(windowID: windowID)
         }
-        geckoView.frame = host.bounds
+        // Gecko must not be a descendant of WKWebView: WebKit owns its view
+        // hierarchy, and Firefox can hide/reparent that hierarchy independently.
+        // The native web content controller mounts the selected Gecko surface.
         geckoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         geckoView.backgroundColor = .systemBackground
-        host.addSubview(geckoView)
-        // Keep the actual compositing surface above WebKit's empty scroll view.
-        host.scrollView.isHidden = true
-        geckoView.isHidden = true
+        failureLabel.text = "This page did not render."
+        failureLabel.textAlignment = .center
+        failureLabel.numberOfLines = 0
+        failureLabel.textColor = .secondaryLabel
+        failureLabel.isHidden = true
+        retryButton.setTitle("Retry", for: .normal)
+        retryButton.isHidden = true
+        retryButton.addAction(UIAction { [weak self] _ in
+            self?.reload(bypassCache: true)
+        }, for: .touchUpInside)
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.isClosed else { return }
                 self.updateActivation()
-                if self.loading && !self.committedNavigation { self.armWatchdog() }
+                self.layoutSurface()
+                if self.isVisible {
+                    self.startPendingNavigation()
+                    if !self.loadFailed && !self.hasPainted && self.requestedURL != nil { self.armWatchdog() }
+                }
             }
         }
     }
@@ -106,15 +125,65 @@ final class GeckoTabEngine {
     private func openSession(windowID: String? = nil) {
         guard !isClosed, !session.isOpen() else { return }
         session.open(windowId: windowID)
-        geckoView.session = session
+        if isMounted { geckoView.session = session }
+    }
+
+    func mount(in container: UIView) {
+        guard !isClosed else { return }
+        if surfaceContainer !== container {
+            unmount()
+            surfaceContainer = container
+            container.addSubview(geckoView)
+            container.addSubview(failureLabel)
+            container.addSubview(retryButton)
+        }
+        isMounted = true
+        isVisible = true
+        geckoView.isHidden = isShowingInternalPage
+        layoutSurface()
+        updateActivation()
+        scheduleSurfaceNavigation()
+        if !loadFailed && !hasPainted && requestedURL != nil && hasStartedNavigation && watchdog == nil { armWatchdog() }
+    }
+
+    private func scheduleSurfaceNavigation() {
+        DispatchQueue.main.async { [weak self] in self?.startPendingNavigation() }
+    }
+
+    func unmount() {
+        isMounted = false
+        isVisible = false
+        watchdog?.cancel()
+        watchdog = nil
+        geckoView.session = nil
+        geckoView.removeFromSuperview()
+        failureLabel.removeFromSuperview()
+        retryButton.removeFromSuperview()
+        surfaceContainer = nil
+        updateActivation()
     }
 
     func layoutSurface() {
-        guard let host, !isClosed else { return }
-        if geckoView.frame != host.bounds { geckoView.frame = host.bounds }
-        if host.subviews.last !== geckoView { host.bringSubviewToFront(geckoView) }
-        if session.isOpen(), geckoView.subviews.isEmpty {
+        guard let container = surfaceContainer, !isClosed else { return }
+        if geckoView.frame != container.bounds { geckoView.frame = container.bounds }
+        container.bringSubviewToFront(geckoView)
+        container.bringSubviewToFront(failureLabel)
+        container.bringSubviewToFront(retryButton)
+        failureLabel.frame = CGRect(x: 24, y: max(0, container.bounds.midY - 60),
+                                    width: max(0, container.bounds.width - 48), height: 48)
+        retryButton.frame = CGRect(x: 24, y: container.bounds.midY, 
+                                   width: max(0, container.bounds.width - 48), height: 48)
+        if session.isOpen() && (geckoView.session !== session || geckoView.subviews.isEmpty) {
             geckoView.session = session
+        }
+    }
+
+    func surfaceDidLayout() {
+        layoutSurface()
+        if requestedURL != nil && !hasStartedNavigation { scheduleSurfaceNavigation() }
+        if !loadFailed && isMounted && isVisible && surfaceContainer?.window != nil && session.isOpen() && !hasPainted && requestedURL != nil && watchdog == nil {
+            updateActivation()
+            armWatchdog()
         }
     }
 
@@ -124,9 +193,8 @@ final class GeckoTabEngine {
         if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
         foregroundObserver = nil
         watchdog?.cancel()
-        geckoView.session = nil
+        unmount()
         session.close()
-        geckoView.removeFromSuperview()
     }
 
     // MARK: Commands from Firefox
@@ -134,9 +202,10 @@ final class GeckoTabEngine {
     func load(_ url: URL?, bypassCache: Bool = false) {
         guard let url, !isClosed else { return }
         deferredRestore = nil
+        pendingBypassCache = bypassCache
         recoveryAttempts = 0
         navigationGeneration += 1
-        if url.scheme?.lowercased() == "internal" {
+        if InternalURL.isValid(url: url) {
             showFirefoxInternalPage(url)
             return
         }
@@ -144,29 +213,42 @@ final class GeckoTabEngine {
         requestedURL = url
         hasStartedNavigation = false
         committedNavigation = false
-        geckoView.isHidden = (currentURL?.scheme?.lowercased() == "internal")
+        hasPainted = false
+        failureLabel.isHidden = true
+        retryButton.isHidden = true
+        geckoView.isHidden = false
         // Do not set currentURL until Gecko commits: the displayed origin
         // must never claim to be a page that has not actually loaded.
         change("loading") { loading = true }
         change("estimatedProgress") { progress = 0.1 }
         loadFailed = false
-        // The native homepage is shown instead of the TabWebView until the
-        // first commit; waiting for didMoveToWindow here would deadlock it.
-        startPendingNavigation(bypassCache: bypassCache)
+        // Mount the selected tab before sending the navigation to Gecko.
+        // Background tabs keep their pending URL until selected.
+        if let host, let browser = host.navigationDelegate as? BrowserViewController {
+            DispatchQueue.main.async { [weak host, weak browser] in
+                guard let host else { return }
+                browser?.prepareGeckoNavigation(host)
+            }
+        }
+        scheduleSurfaceNavigation()
     }
 
     private func startPendingNavigation(bypassCache: Bool = false) {
-        guard !isClosed, let url = requestedURL, !hasStartedNavigation else { return }
+        guard !isClosed, !loadFailed, isVisible, isMounted, !isShowingInternalPage, surfaceContainer?.window != nil,
+              geckoView.bounds.width > 0, geckoView.bounds.height > 0,
+              let url = requestedURL, !hasStartedNavigation else { return }
         hasStartedNavigation = true
         applySettings(for: url)
         openSession()
+        layoutSurface()
         updateActivation()
         if let state = deferredRestore {
             deferredRestore = nil
             session.restoreState(state)
         } else {
-            session.load(url.absoluteString, flags: bypassCache ? GeckoSessionLoadFlags.bypassCache : GeckoSessionLoadFlags.none)
+            session.load(url.absoluteString, flags: (bypassCache || pendingBypassCache) ? GeckoSessionLoadFlags.bypassCache : GeckoSessionLoadFlags.none)
         }
+        pendingBypassCache = false
         armWatchdog()
     }
 
@@ -183,13 +265,14 @@ final class GeckoTabEngine {
             showFirefoxInternalPage(currentURL)
             return
         }
-        if (loading || loadFailed), let url = requestedURL {
+        if (loading || loadFailed || !hasPainted), let url = requestedURL ?? currentURL {
             load(url, bypassCache: bypassCache)
         } else if session.isOpen(), let url = currentURL, url.absoluteString != "about:blank" {
             requestedURL = url
             recoveryAttempts = 0
             navigationGeneration += 1
             committedNavigation = false
+            hasPainted = false
             applySettings(for: url)
             updateActivation()
             session.reload(flags: bypassCache ? GeckoSessionLoadFlags.bypassCache : GeckoSessionLoadFlags.none)
@@ -209,26 +292,16 @@ final class GeckoTabEngine {
         updateActivation()
     }
 
-    func setVisible(_ visible: Bool) {
-        guard !isClosed else { return }
-        isVisible = visible
-        if visible {
-            layoutSurface()
-            if !isShowingInternalPage {
-                startPendingNavigation()
-                if loading && !committedNavigation { armWatchdog() }
-            }
-        }
-        updateActivation()
-    }
-
     private func updateActivation() {
         guard session.isOpen() else { return }
-        let active = (isVisible || (loading && !committedNavigation)) && !isShowingInternalPage
+        let active = isVisible && isMounted && surfaceContainer?.window != nil && !isShowingInternalPage
+            && UIApplication.shared.applicationState != .background
         session.setActive(active)
         session.setAddonTabActive(isVisible)
-        session.setFocused(isVisible && active)
+        session.setFocused(active)
     }
+
+    var hasPendingWebNavigation: Bool { requestedURL != nil && !isShowingInternalPage }
 
     var interactionState: Data? {
         guard !isShowingInternalPage,
@@ -245,7 +318,7 @@ final class GeckoTabEngine {
               let index = state.currentHistoryIndex, state.history.indices.contains(index),
               let url = URL(string: state.history[index].url),
               url.absoluteString != "about:blank",
-              url.scheme?.lowercased() != "internal",
+              !InternalURL.isValid(url: url),
               expectedURL == nil || expectedURL == url else {
             return false
         }
@@ -257,12 +330,19 @@ final class GeckoTabEngine {
         deferredRestore = state
         hasStartedNavigation = false
         committedNavigation = false
+        hasPainted = false
         change("title") { currentTitle = state.history[index].title }
         change("loading") { loading = true }
         change("estimatedProgress") { progress = 0.1 }
         geckoView.isHidden = false
         loadFailed = false
-        startPendingNavigation()
+        if let host, let browser = host.navigationDelegate as? BrowserViewController {
+            DispatchQueue.main.async { [weak host, weak browser] in
+                guard let host else { return }
+                browser?.prepareGeckoNavigation(host)
+            }
+        }
+        scheduleSurfaceNavigation()
         return true
     }
 
@@ -274,8 +354,8 @@ final class GeckoTabEngine {
         watchdog = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 25_000_000_000)
             guard !Task.isCancelled, let self,
-                  self.navigationGeneration == generation, self.loading,
-                  !self.committedNavigation,
+                  self.navigationGeneration == generation, self.isVisible, self.isMounted,
+                  !self.hasPainted,
                   UIApplication.shared.applicationState == .active else { return }
             self.recoverFromContentProcessLoss()
         }
@@ -294,6 +374,8 @@ final class GeckoTabEngine {
         watchdog?.cancel()
         if session.isOpen() { session.stop() }
         geckoView.isHidden = true
+        failureLabel.isHidden = true
+        retryButton.isHidden = true
         updateActivation()
         host.navigationDelegate?.webView?(host, didStartProvisionalNavigation: nil)
         change("URL") { currentURL = url }
@@ -316,6 +398,7 @@ final class GeckoTabEngine {
         applySettings(for: url)
         requestedURL = url
         committedNavigation = false
+        hasPainted = false
         change("loading") { loading = true }
         change("estimatedProgress") { progress = 0.1 }
         host.navigationDelegate?.webView?(host, didStartProvisionalNavigation: nil)
@@ -328,9 +411,8 @@ final class GeckoTabEngine {
         // Gecko emits an initial about:blank when its window opens. It is not
         // a commit for the actual requested navigation or restored history.
         if url.absoluteString == "about:blank", requestedURL?.absoluteString != "about:blank" { return }
-        if url.scheme?.lowercased() == "internal" { return }
+        if InternalURL.isValid(url: url) { return }
         committedNavigation = true
-        watchdog?.cancel()
         if currentURL != url { change("title") { currentTitle = nil } }
         change("URL") { currentURL = url }
         change("hasOnlySecureContent") { isSecure = url.scheme?.lowercased() == "https" }
@@ -353,13 +435,28 @@ final class GeckoTabEngine {
             // either commits, reports failure, or hits the bounded watchdog.
             return
         }
-        watchdog?.cancel()
-        requestedURL = nil
-        recoveryAttempts = 0
+        // A location/stop event is not evidence that pixels reached UIKit.
+        // Keep the watchdog armed until Gecko reports an actual paint.
+        if hasPainted || requestedURL?.absoluteString == "about:blank" {
+            watchdog?.cancel()
+            watchdog = nil
+            requestedURL = nil
+        }
         change("estimatedProgress") { progress = 1 }
         change("loading") { loading = false }
         updateActivation()
         host.navigationDelegate?.webView?(host, didFinish: nil)
+    }
+
+    fileprivate func didPaint() {
+        guard isMounted, isVisible, !isShowingInternalPage, committedNavigation else { return }
+        hasPainted = true
+        watchdog?.cancel()
+        recoveryAttempts = 0
+        if !loading { requestedURL = nil }
+        failureLabel.isHidden = true
+        retryButton.isHidden = true
+        layoutSurface()
     }
 
     fileprivate func titleChanged(_ title: String) {
@@ -408,9 +505,11 @@ final class GeckoTabEngine {
     fileprivate func recoverFromContentProcessLoss() {
         guard !isClosed, !isShowingInternalPage else { return }
         watchdog?.cancel()
+        watchdog = nil
         let url = requestedURL ?? currentURL
         guard recoveryAttempts < 1, let url, url.absoluteString != "about:blank" else {
             loadFailed = true
+            hasPainted = false
             change("loading") { loading = false }
             change("estimatedProgress") { progress = 1 }
             // Keep the last committed origin; the user can retry with Reload.
@@ -418,9 +517,12 @@ final class GeckoTabEngine {
             geckoView.session = nil
             session.close()
             session = GeckoSession(settings: Self.sessionSettings(for: url, isPrivate: isPrivate), isPrivateMode: isPrivate)
+            if let url { requestedURL = url }
             attachDelegates()
-            hasStartedNavigation = false
+            hasStartedNavigation = true // explicit Retry is required after the bounded attempt
             geckoView.isHidden = false
+            failureLabel.isHidden = false
+            retryButton.isHidden = false
             return
         }
         recoveryAttempts += 1
@@ -434,9 +536,10 @@ final class GeckoTabEngine {
         deferredRestore = nil
         hasStartedNavigation = false
         committedNavigation = false
+        hasPainted = false
         change("loading") { loading = true }
         change("estimatedProgress") { progress = 0.1 }
-        startPendingNavigation()
+        scheduleSurfaceNavigation()
     }
 
     // MARK: User agent
@@ -582,6 +685,14 @@ final class GeckoTabDelegateBridge: ProgressDelegate, NavigationDelegate, Conten
     // ContentDelegate
     func onTitleChange(session: GeckoSession, title: String) {
         onMain(session: session) { $0.titleChanged(title) }
+    }
+
+    func onFirstComposite(session: GeckoSession) {
+        onMain(session: session) { $0.didPaint() }
+    }
+
+    func onFirstContentfulPaint(session: GeckoSession) {
+        onMain(session: session) { $0.didPaint() }
     }
 
     func onCrash(session: GeckoSession) {

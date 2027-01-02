@@ -28,7 +28,7 @@ from pathlib import Path
 OVERLAY = Path(__file__).resolve().parents[1] / "Client"
 CLIENT = Path("firefox-ios/Client")
 MARKER = "// firefox-gecko-ios overlay"
-GECKO_IMPORTS = ["@preconcurrency import GeckoView", "import ObjectiveC"]
+GECKO_IMPORTS = ["@preconcurrency import GeckoView", "import ObjectiveC", "import Shared"]
 
 
 def replace_once(text: str, old: str, new: str, where: str) -> str:
@@ -364,11 +364,6 @@ TAB_WEBVIEW_OVERRIDES = """
         }
     }
 
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        gecko?.setVisible(window != nil)
-    }
-
     override func layoutSubviews() {
         super.layoutSubviews()
         gecko?.layoutSurface()
@@ -522,7 +517,8 @@ def patch_tab_lifecycle(root: Path) -> None:
         "        if needsReload {\n",
         "        updateUIAfterTabSelection(selectedTab: selectedTab, previousTab: previousTab)\n"
         "        if let gecko = selectedTab.webView?.gecko {\n"
-        "            updateInContentHomePanel(gecko.currentURL ?? selectedTab.url)\n"
+        "            if gecko.hasPendingWebNavigation { showEmbeddedWebview() }\n"
+        "            else { updateInContentHomePanel(gecko.currentURL ?? selectedTab.url) }\n"
         "        }\n"
         "\n"
         "        if needsReload {\n",
@@ -530,6 +526,76 @@ def patch_tab_lifecycle(root: Path) -> None:
     )
     path.write_text(text, encoding="utf-8")
     print(f"patched Gecko tab selection in {path}")
+
+    # The compositor is hosted by the same controller as the WK placeholder,
+    # but NOT inside WebKit's managed hierarchy.
+    path = root / CLIENT / "Frontend/Browser/WebView/WebviewViewController.swift"
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(
+        text,
+        "        view.addSubview(webView)\n        webView.pinToSuperview()\n",
+        "        if webView.superview !== view {\n"
+        "            view.addSubview(webView)\n"
+        "            webView.pinToSuperview()\n"
+        "        }\n"
+        "        if let gecko = (webView as? TabWebView)?.gecko { gecko.mount(in: view) }\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "        self.webView = webView\n        setupWebView()\n",
+        "        if GeckoTabEngine.isEnabled && self.webView !== webView {\n"
+        "            (self.webView as? TabWebView)?.gecko?.unmount()\n"
+        "            self.webView?.removeFromSuperview()\n"
+        "        }\n"
+        "        self.webView = webView\n        setupWebView()\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "    // MARK: - ScreenshotableView\n",
+        "    override func viewDidAppear(_ animated: Bool) {\n"
+        "        super.viewDidAppear(animated)\n"
+        "        (webView as? TabWebView)?.gecko?.surfaceDidLayout()\n"
+        "    }\n\n"
+        "    override func viewDidLayoutSubviews() {\n"
+        "        super.viewDidLayoutSubviews()\n"
+        "        (webView as? TabWebView)?.gecko?.surfaceDidLayout()\n"
+        "    }\n\n"
+        "    // MARK: - ScreenshotableView\n",
+        str(path),
+    )
+    path.write_text(text, encoding="utf-8")
+
+    path = root / CLIENT / "Frontend/Browser/BrowserViewController/Views/BrowserViewController.swift"
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(
+        text,
+        "    func showEmbeddedWebview() {\n",
+        "    func prepareGeckoNavigation(_ webView: TabWebView) {\n"
+        "        guard tabManager.selectedTab?.webView === webView,\n"
+        "              webView.gecko?.hasPendingWebNavigation == true else { return }\n"
+        "        showEmbeddedWebview()\n"
+        "        view.layoutIfNeeded()\n"
+        "        webView.gecko?.surfaceDidLayout()\n"
+        "    }\n\n"
+        "    func showEmbeddedWebview() {\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "            previousWebView.endEditing(true)\n",
+        "            previousWebView.gecko?.unmount()\n"
+        "            previousWebView.endEditing(true)\n",
+        str(path),
+    )
+    text = replace_once(
+        text,
+        "            if !isSelectedTab, let webView = tab.webView, tab.screenshot == nil {\n",
+        "            if !isSelectedTab, let webView = tab.webView, webView.gecko == nil, tab.screenshot == nil {\n",
+        str(path),
+    )
+    path.write_text(text, encoding="utf-8")
 
 
 def patch_empty_onboarding(root: Path) -> None:
