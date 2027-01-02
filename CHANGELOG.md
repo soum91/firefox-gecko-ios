@@ -1,5 +1,13 @@
 # Changelog
 
+## [native-gecko-159.0-build-69] - 2027-01-02
+
+## Verified changes since native-gecko-159.0-build-68
+
+- Index Firefox Gecko (Native UI) build 68 in FlareStore ([`6776364b`](https://github.com/soum91/firefox-gecko-ios/commit/6776364ba8cc612d3560f80c210ed18c300fe1bc); `source.json`)
+
+[Inspect exact code changes](https://github.com/soum91/firefox-gecko-ios/compare/native-gecko-159.0-build-68...native-gecko-159.0-build-69)
+
 ## [native-gecko-159.0-build-68] - 2027-01-01
 
 ## Verified changes since native-gecko-159.0-build-67
