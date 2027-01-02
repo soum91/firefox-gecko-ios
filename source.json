@@ -19,6 +19,15 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "159.0.69",
+          "buildVersion": "69",
+          "date": "2027-01-02",
+          "localizedDescription": "Build 69. Black-page repair: mount Gecko directly in the native content controller, attach before navigation, open restored tabs lazily, and detect missing compositor paint with bounded recovery and a visible Retry action. Reuses the compiled v3 engine; device validation pending. Re-sign everything, including XUL.dylib, GeckoView.framework and Reynard Helper.appex.",
+          "downloadURL": "https://github.com/soum91/firefox-gecko-ios/releases/download/native-gecko-159.0-build-69/Firefox-Gecko-Native-159.0-build-69.ipa",
+          "size": 365484244,
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "159.0.68",
           "buildVersion": "68",
           "date": "2027-01-01",
@@ -98,22 +107,13 @@
           "downloadURL": "https://github.com/soum91/firefox-gecko-ios/releases/download/native-gecko-159.0-build-52/Firefox-Gecko-Native-159.0-build-52.ipa",
           "size": 365345595,
           "minOSVersion": "15.0"
-        },
-        {
-          "version": "159.0.50",
-          "buildVersion": "50",
-          "date": "2026-11-07",
-          "localizedDescription": "Build 50. Mozilla's Firefox 159 app (its own UI, tab tray, menus and settings) with web pages rendered by the Reynard Gecko engine instead of WebKit. Re-sign everything, including XUL.dylib, GeckoView.framework and Reynard Helper.appex.",
-          "downloadURL": "https://github.com/soum91/firefox-gecko-ios/releases/download/native-gecko-159.0-build-50/Firefox-Gecko-Native-159.0-build-50.ipa",
-          "size": 365345593,
-          "minOSVersion": "15.0"
         }
       ],
-      "version": "159.0.68",
-      "versionDate": "2027-01-01",
-      "versionDescription": "Build 68. Navigation and session repair: filter startup blank URLs, avoid duplicate loads and restores, keep Gecko active until the page commits, repair view attachment and bound failed-session recovery. Reuses the verified v3 compiled engine. Re-sign everything, including XUL.dylib, GeckoView.framework and Reynard Helper.appex.",
-      "downloadURL": "https://github.com/soum91/firefox-gecko-ios/releases/download/native-gecko-159.0-build-68/Firefox-Gecko-Native-159.0-build-68.ipa",
-      "size": 365413153
+      "version": "159.0.69",
+      "versionDate": "2027-01-02",
+      "versionDescription": "Build 69. Black-page repair: mount Gecko directly in the native content controller, attach before navigation, open restored tabs lazily, and detect missing compositor paint with bounded recovery and a visible Retry action. Reuses the compiled v3 engine; device validation pending. Re-sign everything, including XUL.dylib, GeckoView.framework and Reynard Helper.appex.",
+      "downloadURL": "https://github.com/soum91/firefox-gecko-ios/releases/download/native-gecko-159.0-build-69/Firefox-Gecko-Native-159.0-build-69.ipa",
+      "size": 365484244
     }
   ],
   "news": []
